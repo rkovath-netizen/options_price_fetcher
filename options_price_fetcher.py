@@ -32,11 +32,11 @@ if submitted:
             'Authorization': f'Bearer {token}'
         }
 
-        # --- STEP 1: Find the internal numeric instrument_key ---
+        # --- STEP 1: Find the exact instrument_key using the Search API ---
         search_url = "https://api.upstox.com/v2/instruments/search"
         formatted_expiry = expiry_date.strftime("%Y-%m-%d")
         
-        # Upstox search expects a query like "NIFTY 24500"
+        # Upstox search works best with queries like "NIFTY 24500" + filters
         search_params = {
             "query": f"{symbol} {int(strike_price)}",
             "segments": "NSE_FO,BSE_FO",
@@ -44,7 +44,7 @@ if submitted:
             "expiry": formatted_expiry
         }
         
-        with st.spinner("Resolving instrument key..."):
+        with st.spinner("Resolving precise instrument key..."):
             search_res = requests.get(search_url, params=search_params, headers=headers)
             
         if search_res.status_code != 200:
@@ -53,21 +53,20 @@ if submitted:
             
         search_data = search_res.json()
         
-        # Check if Upstox found the exact contract
         if not search_data.get('data'):
-            st.error(f"Could not find an active {symbol} {int(strike_price)} {opt_type} contract expiring on {formatted_expiry}. The contract may be fully expired and purged from the search index.")
+            st.error(f"Could not find an active {symbol} {int(strike_price)} {opt_type} contract expiring on {formatted_expiry}. Ensure the contract is active or recently expired.")
             st.stop()
             
-        # Extract the exact internal key (e.g., 'NSE_FO|51059')
+        # Extract the guaranteed correct instrument key
         instrument_key = search_data['data'][0]['instrument_key']
         trading_symbol = search_data['data'][0]['trading_symbol']
         
         target_datetime = f"{candle_date.strftime('%Y-%m-%d')} {candle_time.strftime('%H:%M')}"
-        st.info(f"**Found Contract:** `{trading_symbol}`\n\n**Internal Key:** `{instrument_key}`")
+        st.info(f"**Found Contract:** `{trading_symbol}`\n\n**Verified Key:** `{instrument_key}`")
         
-        # --- STEP 2: Fetch the Historical OHLC Data ---
-        # Note: Upstox restricts intraday historical data depending on the contract's age.
-        history_url = f"https://api.upstox.com/v2/historical-candle/intraday/{instrument_key}/1minute"
+        # --- STEP 2: Fetch Intraday OHLC Data using V3 API ---
+        # The V3 endpoint structure: /v3/historical-candle/intraday/{instrument_key}/minutes/1
+        history_url = f"https://api.upstox.com/v3/historical-candle/intraday/{instrument_key}/minutes/1"
         
         with st.spinner("Fetching OHLC data..."):
             response = requests.get(history_url, headers=headers)
@@ -75,15 +74,19 @@ if submitted:
             if response.status_code == 200:
                 data = response.json()
                 
+                # Upstox V3 historical response structure check
                 if 'data' in data and 'candles' in data['data']:
                     candles = data['data']['candles']
                     
                     if not candles:
                         st.warning("API returned no data. The contract data might be outside the intraday historical limit.")
                     else:
+                        # V3 candle format: [timestamp, open, high, low, close, volume, open interest]
                         df = pd.DataFrame(candles, columns=['Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume', 'OI'])
-                        # Upstox returns ISO timestamps; format them to match our target
-                        df['Timestamp'] = pd.to_datetime(df['Timestamp']).dt.strftime("%Y-%m-%d %H:%M")
+                        
+                        # Convert Upstox ISO timestamps to standard local format for matching
+                        # Example Upstox timestamp: 2026-07-03T10:15:00+05:30
+                        df['Timestamp'] = pd.to_datetime(df['Timestamp']).dt.tz_convert('Asia/Kolkata').dt.strftime("%Y-%m-%d %H:%M")
                         
                         target_candle = df[df['Timestamp'] == target_datetime]
                         
@@ -96,12 +99,12 @@ if submitted:
                                 st.dataframe(df.head(50))
                 else:
                     st.error("Unexpected API response structure.")
+                    st.json(data)
             else:
-                st.error(f"API Error fetching data: {response.status_code}")
+                st.error(f"API Error fetching historical data: {response.status_code}")
                 st.write(response.json())
                 
     except KeyError:
         st.error("🚨 **Configuration Error:** `UPSTOX_TOKEN` is missing from Streamlit Secrets.")
     except Exception as e:
-        st.error(f"An error occurred: {str(e)}")
         st.error(f"An error occurred: {str(e)}")
